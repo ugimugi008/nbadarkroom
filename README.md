@@ -2,7 +2,8 @@
 
 A 2-player NBA mystery draft and streetball blacktop simulation across official 1946–present NBA player-seasons.
 
-Static React + Vite app. Online rooms and Google sign-in run on Firebase (Firestore + Auth); there is no backend server.
+- **Solo vs CPU** runs entirely in the browser.
+- **Online room code**: one player creates a room and sends the 6-character code (or invite link) to a friend. No accounts or sign-in. Rooms live in Upstash Redis via a single Vercel function (`api/room.ts`), which checks every move, and expire 6 hours after the last move.
 
 ## Run locally
 
@@ -11,16 +12,19 @@ bun install      # or: npm install
 bun run dev      # http://localhost:3000
 ```
 
-## Build
+Locally, online rooms are kept in memory, so you can test with two browser windows without any setup.
 
-```bash
-bun run build    # outputs to dist/
-```
+## Deploy (Vercel + Upstash)
 
-## Deploy (Vercel)
+1. Import this repo at vercel.com/new (framework **Vite** is detected; no settings to change) and deploy.
+2. In the Vercel project: **Storage → Create / Connect → Upstash for Redis**. Pick the **Free** plan and the **Frankfurt (eu-central-1)** region, then connect it to the project. This adds the `KV_REST_API_URL` / `KV_REST_API_TOKEN` (or `UPSTASH_REDIS_REST_*`) environment variables.
+3. **Redeploy** (Deployments → ⋯ → Redeploy) so the function picks up the new variables.
 
-1. Import this repo in Vercel. Framework preset: **Vite** (auto-detected). Build command `vite build`, output `dist`. No environment variables are needed.
-2. In the Firebase console for project `gen-lang-client-0393028964` → **Authentication → Settings → Authorized domains**, add your Vercel domain (e.g. `nbadarkroom.vercel.app`) or Google sign-in will fail with `auth/unauthorized-domain`.
-3. Firestore security rules live in `firestore.rules`.
+The API function runs in Frankfurt (`fra1`, set in `vercel.json`) next to the database. The site itself is served from Vercel's global CDN.
 
-The Firebase web config in `firebase-applet-config.json` is a public client identifier, not a secret; access is controlled by the Firestore rules.
+## How online rooms work
+
+- Each browser gets a random private player id (stored in localStorage). It is sent as `x-player-token` and never shown to the other player.
+- `GET /api/room?code=…&since=<version>` polls for changes about once a second.
+- `POST /api/room` with `op: create | join | action | leave`. Moves (`pick`, `reveal`, `advance`, `react`) are validated by `api/_lib/rules.ts`. Saves are compare-and-set, so simultaneous clicks never corrupt a room.
+- Refreshing the page puts you back in your room.

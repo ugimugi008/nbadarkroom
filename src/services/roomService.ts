@@ -1,30 +1,10 @@
-import {
-  deleteDoc,
-  doc,
-  getDoc,
-  onSnapshot,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  type Unsubscribe,
-} from 'firebase/firestore';
 import { generateDraftPacks } from '../engine/packGenerator';
-import type { DraftRoom, RoundPickPair } from '../types/game';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import type { DraftRoom, PlayerSide, RoundPickPair } from '../types/game';
 
-const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-
-export function generateRoomCode(): string {
-  let code = '';
-  for (let i = 0; i < 6; i++) {
-    code += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)];
-  }
-  return code;
-}
+// ---------- shared helpers (also used by solo mode / lobby) ----------
 
 export function sanitizeDisplayName(name: string): string {
-  const trimmed = name.trim().replace(/\s+/g, ' ');
-  return trimmed.slice(0, 24);
+  return name.trim().replace(/\s+/g, ' ').slice(0, 24);
 }
 
 export function normalizeRoomCode(input: string): string {
@@ -32,157 +12,190 @@ export function normalizeRoomCode(input: string): string {
 }
 
 export function buildEmptyPicks(): RoundPickPair[] {
-  return Array.from({ length: 6 }, () => ({
-    hostCardIndex: null,
-    guestCardIndex: null,
-  }));
+  return Array.from({ length: 6 }, () => ({ hostCardIndex: null, guestCardIndex: null }));
 }
 
-export async function createOnlineRoom(hostUid: string, rawHostName: string): Promise<string> {
-  const hostName = sanitizeDisplayName(rawHostName);
-  if (!hostName) {
-    throw new Error('Enter your player name before creating a room.');
-  }
+// ---------- anonymous player identity (no sign-in) ----------
 
-  const roomCode = generateRoomCode();
-  const path = `rooms/${roomCode}`;
+const TOKEN_KEY = 'nbadarkroom_player_id';
+const ACTIVE_ROOM_KEY = 'nbadarkroom_active_room';
+let memoryToken: string | null = null;
+
+function randomToken(): string {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function getPlayerToken(): string {
+  try {
+    let token = window.localStorage.getItem(TOKEN_KEY);
+    if (!token) {
+      token = randomToken();
+      window.localStorage.setItem(TOKEN_KEY, token);
+    }
+    return token;
+  } catch {
+    memoryToken ??= randomToken();
+    return memoryToken;
+  }
+}
+
+export function rememberActiveRoom(code: string | null): void {
+  try {
+    if (code) window.localStorage.setItem(ACTIVE_ROOM_KEY, code);
+    else window.localStorage.removeItem(ACTIVE_ROOM_KEY);
+  } catch {
+    // storage unavailable: resume-after-refresh just won't work
+  }
+}
+
+export function getRememberedRoom(): string | null {
+  try {
+    return window.localStorage.getItem(ACTIVE_ROOM_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function inviteLinkFor(code: string): string {
+  return `${window.location.origin}/?room=${code}`;
+}
+
+// ---------- API calls ----------
+
+export interface RoomSnapshot {
+  room: DraftRoom;
+  version: number;
+  side: PlayerSide;
+}
+
+export class RoomGoneError extends Error {}
+
+export type RoomAction =
+  | { type: 'pick'; round: number; cardIndex: number }
+  | { type: 'reveal'; round: number }
+  | { type: 'advance'; round: number }
+  | { type: 'react'; chip: string };
+
+async function call<T>(method: 'GET' | 'POST', query: string, body?: unknown): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`/api/room${query}`, {
+      method,
+      headers: {
+        'x-player-token': getPlayerToken(),
+        ...(body ? { 'content-type': 'application/json' } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      cache: 'no-store',
+    });
+  } catch {
+    throw new Error('Could not reach the game server. Check your connection.');
+  }
+  let data: Record<string, unknown> = {};
+  try {
+    data = await res.json();
+  } catch {
+    // non-JSON error page
+  }
+  if (!res.ok) {
+    const message = typeof data.error === 'string' ? data.error : `Server error (${res.status}).`;
+    if (res.status === 404) throw new RoomGoneError(message);
+    throw new Error(message);
+  }
+  return data as T;
+}
+
+export function createOnlineRoom(hostName: string): Promise<RoomSnapshot> {
+  const name = sanitizeDisplayName(hostName);
+  if (!name) return Promise.reject(new Error('Enter your player name before creating a room.'));
   const packSeed = Math.floor(Math.random() * 1_000_000_000) + 1;
   const simSeed = Math.floor(Math.random() * 1_000_000_000) + 1;
-
-  const newRoom: DraftRoom = {
-    roomCode,
-    hostUid,
-    guestUid: null,
-    hostName,
-    guestName: null,
-    status: 'waiting',
-    currentRoundIndex: 0,
-    firstPicker: 'host',
-    activeTurnUid: hostUid,
+  return call('POST', '', {
+    op: 'create',
+    name,
     roundPacks: generateDraftPacks(packSeed),
-    picks: buildEmptyPicks(),
-    revealStage: 'hidden',
-    reactions: { host: null, guest: null },
     simSeed,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+  });
+}
+
+export function joinOnlineRoom(rawCode: string, guestName: string): Promise<RoomSnapshot> {
+  const code = normalizeRoomCode(rawCode);
+  const name = sanitizeDisplayName(guestName);
+  if (!name) return Promise.reject(new Error('Enter your player name before joining a room.'));
+  if (code.length !== 6) return Promise.reject(new Error('Room code must be 6 letters or numbers.'));
+  return call('POST', '', { op: 'join', code, name });
+}
+
+export function sendRoomAction(code: string, action: RoomAction): Promise<RoomSnapshot> {
+  return call('POST', '', { op: 'action', code, action });
+}
+
+export async function leaveOnlineRoom(code: string): Promise<void> {
+  await call('POST', '', { op: 'leave', code });
+}
+
+export function fetchRoom(code: string, since = 0): Promise<RoomSnapshot | { unchanged: true; version: number }> {
+  return call('GET', `?code=${encodeURIComponent(code)}&since=${since}`);
+}
+
+/**
+ * Polls the room for changes (about once a second, slower when the tab is hidden).
+ * `push` lets callers feed in fresher snapshots from their own action responses.
+ */
+export function subscribeToRoom(
+  code: string,
+  onSnapshot: (snap: RoomSnapshot) => void,
+  onGone: (message: string) => void,
+  onTransientError: (message: string | null) => void
+): { stop: () => void; push: (snap: RoomSnapshot) => void } {
+  let version = 0;
+  let stopped = false;
+  let timer: number | undefined;
+
+  const push = (snap: RoomSnapshot) => {
+    if (stopped || snap.version < version) return;
+    version = snap.version;
+    onSnapshot(snap);
   };
 
-  try {
-    await setDoc(doc(db, 'rooms', roomCode), newRoom);
-    return roomCode;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
-}
-
-export async function joinOnlineRoom(
-  rawCode: string,
-  guestUid: string,
-  rawGuestName: string
-): Promise<void> {
-  const roomCode = normalizeRoomCode(rawCode);
-  const guestName = sanitizeDisplayName(rawGuestName);
-  if (!guestName) {
-    throw new Error('Enter your player name before joining a room.');
-  }
-  if (!/^[A-Z0-9]{6}$/.test(roomCode)) {
-    throw new Error('Room code must be 6 letters or numbers.');
-  }
-
-  const path = `rooms/${roomCode}`;
-  const roomRef = doc(db, 'rooms', roomCode);
-
-  let snap;
-  try {
-    snap = await getDoc(roomRef);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
-
-  if (!snap.exists()) {
-    throw new Error(`No active room found for code ${roomCode}.`);
-  }
-
-  const existing = snap.data() as DraftRoom;
-  if (existing.hostUid === guestUid) {
-    return; // Rejoining own hosted room
-  }
-  if (existing.guestUid === guestUid) {
-    return; // Rejoining as existing guest
-  }
-  if (existing.status !== 'waiting' || existing.guestUid !== null) {
-    throw new Error(`Room ${roomCode} already has two players.`);
-  }
-
-  try {
-    await updateDoc(roomRef, {
-      guestUid,
-      guestName,
-      status: 'drafting',
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
-}
-
-export function subscribeToRoom(
-  roomCode: string,
-  onRoom: (room: DraftRoom | null) => void,
-  onError: (err: Error) => void
-): Unsubscribe {
-  const path = `rooms/${roomCode}`;
-  return onSnapshot(
-    doc(db, 'rooms', roomCode),
-    (snapshot) => {
-      if (!snapshot.exists()) {
-        onRoom(null);
+  let inFlight = false;
+  const tick = async () => {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    window.clearTimeout(timer);
+    try {
+      const res = await fetchRoom(code, version);
+      if (!('unchanged' in res)) push(res);
+      onTransientError(null);
+    } catch (err) {
+      if (err instanceof RoomGoneError) {
+        stopped = true;
+        onGone(err.message);
         return;
       }
-      onRoom(snapshot.data() as DraftRoom);
-    },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.GET, path);
-      } catch (wrapped) {
-        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-      }
+      onTransientError(err instanceof Error ? err.message : 'Connection problem.');
+    } finally {
+      inFlight = false;
     }
-  );
-}
+    if (!stopped) {
+      timer = window.setTimeout(tick, document.hidden ? 3000 : 1000);
+    }
+  };
 
-export async function updateOnlineRoom(
-  roomCode: string,
-  updates: Partial<
-    Pick<
-      DraftRoom,
-      | 'picks'
-      | 'activeTurnUid'
-      | 'revealStage'
-      | 'currentRoundIndex'
-      | 'firstPicker'
-      | 'status'
-      | 'reactions'
-    >
-  >
-): Promise<void> {
-  const path = `rooms/${roomCode}`;
-  try {
-    await updateDoc(doc(db, 'rooms', roomCode), {
-      ...updates,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
-}
+  const onVisible = () => {
+    if (!document.hidden && !stopped) void tick();
+  };
+  document.addEventListener('visibilitychange', onVisible);
+  void tick();
 
-export async function deleteWaitingRoom(roomCode: string): Promise<void> {
-  const path = `rooms/${roomCode}`;
-  try {
-    await deleteDoc(doc(db, 'rooms', roomCode));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  return {
+    push,
+    stop: () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    },
+  };
 }

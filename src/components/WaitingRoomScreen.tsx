@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { ArrowLeft, Check, Copy } from 'lucide-react';
+import { ArrowLeft, Check, Copy, Link } from 'lucide-react';
+import { inviteLinkFor } from '../services/roomService';
 
 interface WaitingRoomScreenProps {
   roomCode: string;
@@ -12,13 +13,13 @@ export const WaitingRoomScreen: React.FC<WaitingRoomScreenProps> = ({
   hostName,
   onCancel,
 }) => {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<'code' | 'link' | null>(null);
 
-  const handleCopy = async () => {
+  const handleCopy = async (what: 'code' | 'link') => {
     try {
-      await navigator.clipboard.writeText(roomCode);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      await navigator.clipboard.writeText(what === 'code' ? roomCode : inviteLinkFor(roomCode));
+      setCopied(what);
+      setTimeout(() => setCopied(null), 2000);
     } catch {
       // Fallback ignored if clipboard blocked
     }
@@ -43,23 +44,32 @@ export const WaitingRoomScreen: React.FC<WaitingRoomScreenProps> = ({
           <div className="font-mono-tabular text-4xl font-bold tracking-[0.3em] text-amber-400 select-all">
             {roomCode}
           </div>
-          <button
-            type="button"
-            onClick={handleCopy}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#222936] hover:bg-slate-700 border border-white/10 text-xs font-semibold text-white transition-colors whitespace-nowrap"
-          >
-            {copied ? (
-              <>
+          <div className="flex flex-wrap justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleCopy('code')}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#222936] hover:bg-slate-700 border border-white/10 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+            >
+              {copied === 'code' ? (
                 <Check className="w-3.5 h-3.5 text-emerald-400" />
-                Copied Code
-              </>
-            ) : (
-              <>
+              ) : (
                 <Copy className="w-3.5 h-3.5" />
-                Copy Room Code
-              </>
-            )}
-          </button>
+              )}
+              {copied === 'code' ? 'Copied Code' : 'Copy Room Code'}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleCopy('link')}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#222936] hover:bg-slate-700 border border-white/10 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+            >
+              {copied === 'link' ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Link className="w-3.5 h-3.5" />
+              )}
+              {copied === 'link' ? 'Copied Link' : 'Copy Invite Link'}
+            </button>
+          </div>
         </div>
 
         <button

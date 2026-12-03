@@ -10,3 +10,4 @@ coverage/
 # AI Studio dev artifacts
 .aistudio/
 public/assets/aistudio/
+.vercel

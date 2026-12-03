@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import type { User } from 'firebase/auth';
-import { Copy, LogIn, LogOut, Play } from 'lucide-react';
+import { Copy, Play } from 'lucide-react';
 import { normalizeRoomCode } from '../services/roomService';
 
 type MenuOption = 'solo' | 'online' | 'rules';
@@ -12,13 +11,10 @@ const MENU_ITEMS: ReadonlyArray<{ id: MenuOption; label: string; sub: string }> 
 ];
 
 interface LobbyScreenProps {
-  user: User | null;
-  authReady: boolean;
   playerName: string;
   onChangePlayerName: (name: string) => void;
   onStartSolo: () => void;
-  onSignInGoogle: () => Promise<void>;
-  onSignOut: () => Promise<void>;
+  initialJoinCode?: string;
   onCreateRoom: () => Promise<void>;
   onJoinRoom: (code: string) => Promise<void>;
   useTeamColors: boolean;
@@ -28,13 +24,10 @@ interface LobbyScreenProps {
 }
 
 export const LobbyScreen: React.FC<LobbyScreenProps> = ({
-  user,
-  authReady,
   playerName,
   onChangePlayerName,
   onStartSolo,
-  onSignInGoogle,
-  onSignOut,
+  initialJoinCode = '',
   onCreateRoom,
   onJoinRoom,
   useTeamColors,
@@ -42,8 +35,8 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
   busy,
   errorMsg,
 }) => {
-  const [selectedMenu, setSelectedMenu] = useState<MenuOption>('solo');
-  const [joinCode, setJoinCode] = useState('');
+  const [selectedMenu, setSelectedMenu] = useState<MenuOption>(initialJoinCode ? 'online' : 'solo');
+  const [joinCode, setJoinCode] = useState(initialJoinCode);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -245,41 +238,10 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
 
             {selectedMenu === 'online' && (
               <div className="space-y-4">
-                {!authReady ? (
-                  <p className="text-sm text-stone-400 py-1">Checking account session...</p>
-                ) : !user ? (
-                  <div className="space-y-3">
+                <div className="space-y-4">
                     <p className="text-sm text-stone-300">
-                      Sign in with Google to generate or join a 6-character room code against a friend.
+                      Create a room and send the 6-character code to a friend. No account needed.
                     </p>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={onSignInGoogle}
-                      className="w-full flex items-center justify-center gap-2.5 py-3 px-6 rounded bg-[#F3EAD8] hover:bg-white text-slate-950 font-bold text-sm transition-colors disabled:opacity-50 whitespace-nowrap"
-                    >
-                      <LogIn className="w-4 h-4 shrink-0" />
-                      Sign in with Google
-                    </button>
-                  </div>
-                ) : (
-                  <div className="space-y-4">
-                    <div className="flex items-center justify-between text-xs text-stone-400 pb-2 border-b border-white/10">
-                      <span className="truncate">
-                        Signed in as{' '}
-                        <strong className="text-stone-200">
-                          {user.displayName || user.email}
-                        </strong>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={onSignOut}
-                        className="inline-flex items-center gap-1 text-stone-400 hover:text-white transition-colors shrink-0 ml-2"
-                      >
-                        <LogOut className="w-3.5 h-3.5" />
-                        Sign out
-                      </button>
-                    </div>
 
                     <button
                       type="button"
@@ -320,8 +282,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                         Join Room
                       </button>
                     </form>
-                  </div>
-                )}
+                </div>
               </div>
             )}
 

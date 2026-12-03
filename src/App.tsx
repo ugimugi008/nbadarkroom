@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { DraftArena } from './components/DraftArena';
 import { DraftRecapView } from './components/DraftRecapView';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -7,15 +6,20 @@ import { LobbyScreen } from './components/LobbyScreen';
 import { WaitingRoomScreen } from './components/WaitingRoomScreen';
 import { pickCpuCardIndex } from './engine/cpuPicker';
 import { DRAFT_ROUNDS, generateDraftPacks } from './engine/packGenerator';
-import { auth, signInWithGoogle, signOutUser } from './services/firebase';
 import {
   buildEmptyPicks,
   createOnlineRoom,
-  deleteWaitingRoom,
+  fetchRoom,
+  getRememberedRoom,
   joinOnlineRoom,
+  leaveOnlineRoom,
+  normalizeRoomCode,
+  rememberActiveRoom,
   sanitizeDisplayName,
+  sendRoomAction,
   subscribeToRoom,
-  updateOnlineRoom,
+  type RoomAction,
+  type RoomSnapshot,
 } from './services/roomService';
 import type { DraftRoom, PlayerSide } from './types/game';
 import { blacktopAudio } from './utils/audio';
@@ -45,16 +49,25 @@ function createSoloRoom(playerName: string): DraftRoom {
 }
 
 function DarkroomApp() {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-
-  const [playerName, setPlayerName] = useState('Player 1');
+  const [playerName, setPlayerName] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('nba_darkroom_player_name') || 'Player 1';
+    } catch {
+      return 'Player 1';
+    }
+  });
   const [busy, setBusy] = useState(false);
   const [lobbyError, setLobbyError] = useState<string | null>(null);
 
   const [soloRoom, setSoloRoom] = useState<DraftRoom | null>(null);
   const [onlineRoomCode, setOnlineRoomCode] = useState<string | null>(null);
-  const [onlineRoom, setOnlineRoom] = useState<DraftRoom | null>(null);
+  const [onlineSnap, setOnlineSnap] = useState<RoomSnapshot | null>(null);
+  const [connectionIssue, setConnectionIssue] = useState<string | null>(null);
+  const pushSnapRef = useRef<((snap: RoomSnapshot) => void) | null>(null);
+  const [initialJoinCode] = useState<string>(() =>
+    normalizeRoomCode(new URLSearchParams(window.location.search).get('room') ?? '')
+  );
+  const onlineRoom = onlineSnap?.room ?? null;
 
   const [cpuThinking, setCpuThinking] = useState(false);
   const [muted, setMuted] = useState(false);
@@ -80,17 +93,34 @@ function DarkroomApp() {
     }
   }, [activeRoom]);
 
-  // Listen to Firebase Auth state
+  // Remember the player's name between visits
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
-      if (nextUser?.displayName && playerName === 'Player 1') {
-        setPlayerName(sanitizeDisplayName(nextUser.displayName));
-      }
-      setAuthReady(true);
-    });
-    return () => unsub();
+    try {
+      window.localStorage.setItem('nba_darkroom_player_name', playerName);
+    } catch {
+      // ignore
+    }
   }, [playerName]);
+
+  // After a refresh, drop back into the online room this browser was playing in
+  useEffect(() => {
+    const remembered = getRememberedRoom();
+    if (!remembered) return;
+    let cancelled = false;
+    fetchRoom(remembered)
+      .then((res) => {
+        if (cancelled || 'unchanged' in res || res.room.status === 'finished') {
+          rememberActiveRoom(null);
+          return;
+        }
+        setOnlineSnap(res);
+        setOnlineRoomCode(remembered);
+      })
+      .catch(() => rememberActiveRoom(null));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Support ?autostart=1 for instant solo draft entry
   useEffect(() => {
@@ -100,22 +130,27 @@ function DarkroomApp() {
     }
   }, [soloRoom, onlineRoomCode]);
 
-  // Subscribe to active online Firestore room when authenticated
+  // Poll the active online room for the other player's moves
   useEffect(() => {
-    if (!onlineRoomCode || !authReady || !user) return;
-    const unsub = subscribeToRoom(
+    if (!onlineRoomCode) return;
+    const sub = subscribeToRoom(
       onlineRoomCode,
-      (roomData) => {
-        setOnlineRoom(roomData);
-      },
-      (err) => {
-        setLobbyError(err.message);
+      (snap) => setOnlineSnap(snap),
+      (message) => {
+        rememberActiveRoom(null);
+        setLobbyError(message);
         setOnlineRoomCode(null);
-        setOnlineRoom(null);
-      }
+        setOnlineSnap(null);
+        setConnectionIssue(null);
+      },
+      setConnectionIssue
     );
-    return () => unsub();
-  }, [onlineRoomCode, authReady, user]);
+    pushSnapRef.current = sub.push;
+    return () => {
+      sub.stop();
+      pushSnapRef.current = null;
+    };
+  }, [onlineRoomCode]);
 
   // Trigger CPU turn automatically in Solo mode
   useEffect(() => {
@@ -201,34 +236,20 @@ function DarkroomApp() {
     setSoloRoom(createSoloRoom(clean));
   }, [playerName]);
 
-  const handleSignInGoogle = async () => {
-    setLobbyError(null);
-    setBusy(true);
-    try {
-      const signedIn = await signInWithGoogle();
-      if (signedIn.displayName) {
-        setPlayerName(sanitizeDisplayName(signedIn.displayName));
-      }
-    } catch (err) {
-      setLobbyError(err instanceof Error ? err.message : 'Google sign-in failed.');
-    } finally {
-      setBusy(false);
+  const enterOnlineRoom = (snap: RoomSnapshot) => {
+    setOnlineSnap(snap);
+    setOnlineRoomCode(snap.room.roomCode);
+    rememberActiveRoom(snap.room.roomCode);
+    if (window.location.search) {
+      window.history.replaceState(null, '', window.location.pathname);
     }
   };
 
-  const handleSignOut = async () => {
-    await signOutUser();
-    setOnlineRoomCode(null);
-    setOnlineRoom(null);
-  };
-
   const handleCreateRoom = async () => {
-    if (!user) return;
     setLobbyError(null);
     setBusy(true);
     try {
-      const code = await createOnlineRoom(user.uid, playerName);
-      setOnlineRoomCode(code);
+      enterOnlineRoom(await createOnlineRoom(playerName));
     } catch (err) {
       setLobbyError(err instanceof Error ? err.message : 'Could not create room.');
     } finally {
@@ -237,12 +258,10 @@ function DarkroomApp() {
   };
 
   const handleJoinRoom = async (code: string) => {
-    if (!user) return;
     setLobbyError(null);
     setBusy(true);
     try {
-      await joinOnlineRoom(code, user.uid, playerName);
-      setOnlineRoomCode(code.toUpperCase());
+      enterOnlineRoom(await joinOnlineRoom(code, playerName));
     } catch (err) {
       setLobbyError(err instanceof Error ? err.message : 'Could not join room.');
     } finally {
@@ -250,9 +269,20 @@ function DarkroomApp() {
     }
   };
 
-  const myUid = isSoloCpu ? SOLO_UID : user?.uid ?? '';
-  const mySide: PlayerSide =
-    activeRoom && activeRoom.guestUid === myUid ? 'guest' : 'host';
+  const sendOnline = async (action: RoomAction) => {
+    if (!onlineRoomCode) return;
+    try {
+      const snap = await sendRoomAction(onlineRoomCode, action);
+      pushSnapRef.current?.(snap);
+      setConnectionIssue(null);
+    } catch (err) {
+      setConnectionIssue(err instanceof Error ? err.message : 'Move failed, try again.');
+    }
+  };
+
+  // Online rooms use 'host' / 'guest' as the public player ids.
+  const mySide: PlayerSide = isSoloCpu ? 'host' : onlineSnap?.side ?? 'host';
+  const myUid = isSoloCpu ? SOLO_UID : mySide;
 
   const handleSelectCard = async (cardIndex: number) => {
     if (!activeRoom || activeRoom.revealStage !== 'hidden') return;
@@ -300,11 +330,7 @@ function DarkroomApp() {
           : prev
       );
     } else {
-      await updateOnlineRoom(activeRoom.roomCode, {
-        picks: nextPicks,
-        activeTurnUid: nextTurnUid,
-        revealStage: nextRevealStage,
-      });
+      await sendOnline({ type: 'pick', round: rIdx, cardIndex });
     }
   };
 
@@ -316,9 +342,7 @@ function DarkroomApp() {
         prev ? { ...prev, revealStage: 'all_revealed' } : prev
       );
     } else {
-      await updateOnlineRoom(activeRoom.roomCode, {
-        revealStage: 'all_revealed',
-      });
+      await sendOnline({ type: 'reveal', round: activeRoom.currentRoundIndex });
     }
   };
 
@@ -333,9 +357,7 @@ function DarkroomApp() {
           prev ? { ...prev, status: 'finished' } : prev
         );
       } else {
-        await updateOnlineRoom(activeRoom.roomCode, {
-          status: 'finished',
-        });
+        await sendOnline({ type: 'advance', round: activeRoom.currentRoundIndex });
       }
       return;
     }
@@ -360,13 +382,7 @@ function DarkroomApp() {
           : prev
       );
     } else {
-      await updateOnlineRoom(activeRoom.roomCode, {
-        currentRoundIndex: nextIdx,
-        firstPicker: nextFirst,
-        activeTurnUid: nextActiveTurnUid,
-        revealStage: 'hidden',
-        reactions: { host: null, guest: null },
-      });
+      await sendOnline({ type: 'advance', round: activeRoom.currentRoundIndex });
     }
   };
 
@@ -381,19 +397,19 @@ function DarkroomApp() {
         prev ? { ...prev, reactions: nextReactions } : prev
       );
     } else {
-      await updateOnlineRoom(activeRoom.roomCode, {
-        reactions: nextReactions,
-      });
+      await sendOnline({ type: 'react', chip });
     }
   };
 
   const handleExitMatch = async () => {
-    if (onlineRoom && onlineRoom.status === 'waiting' && onlineRoom.hostUid === user?.uid) {
-      await deleteWaitingRoom(onlineRoom.roomCode).catch(() => {});
+    if (onlineRoom && onlineRoom.status === 'waiting' && mySide === 'host') {
+      await leaveOnlineRoom(onlineRoom.roomCode).catch(() => {});
     }
+    rememberActiveRoom(null);
     setSoloRoom(null);
     setOnlineRoomCode(null);
-    setOnlineRoom(null);
+    setOnlineSnap(null);
+    setConnectionIssue(null);
     setLobbyError(null);
   };
 
@@ -402,21 +418,19 @@ function DarkroomApp() {
       setSoloRoom(createSoloRoom(playerName));
     } else {
       // Return to lobby to spin up a fresh room code for the rematch
+      rememberActiveRoom(null);
       setOnlineRoomCode(null);
-      setOnlineRoom(null);
+      setOnlineSnap(null);
     }
   };
 
   if (!activeRoom) {
     return (
       <LobbyScreen
-        user={user}
-        authReady={authReady}
         playerName={playerName}
         onChangePlayerName={setPlayerName}
         onStartSolo={handleStartSolo}
-        onSignInGoogle={handleSignInGoogle}
-        onSignOut={handleSignOut}
+        initialJoinCode={initialJoinCode}
         onCreateRoom={handleCreateRoom}
         onJoinRoom={handleJoinRoom}
         useTeamColors={useTeamColors}
@@ -427,6 +441,24 @@ function DarkroomApp() {
     );
   }
 
+  const banner =
+    !isSoloCpu && connectionIssue ? (
+      <div
+        role="status"
+        className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 max-w-sm px-4 py-2 rounded-lg bg-red-950/90 border border-red-500/40 text-xs text-red-100 shadow-xl"
+      >
+        {connectionIssue}
+      </div>
+    ) : null;
+
+  return (
+    <>
+      {banner}
+      {renderRoom(activeRoom)}
+    </>
+  );
+
+  function renderRoom(activeRoom: DraftRoom) {
   if (activeRoom.status === 'waiting') {
     return (
       <WaitingRoomScreen
@@ -469,6 +501,7 @@ function DarkroomApp() {
       onExitMatch={handleExitMatch}
     />
   );
+  }
 }
 
 export default function App() {

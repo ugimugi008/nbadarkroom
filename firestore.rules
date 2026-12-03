@@ -1,0 +1,192 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
+    }
+
+    function isValidReactions(r) {
+      return r is map
+        && r.keys().hasAll(['host', 'guest'])
+        && r.keys().hasOnly(['host', 'guest'])
+        && (r.host == null || (r.host is string && r.host.size() >= 1 && r.host.size() <= 24))
+        && (r.guest == null || (r.guest is string && r.guest.size() >= 1 && r.guest.size() <= 24));
+    }
+
+    function isValidRoom(data, roomCode) {
+      return data.keys().hasAll([
+          'roomCode',
+          'hostUid',
+          'guestUid',
+          'hostName',
+          'guestName',
+          'status',
+          'currentRoundIndex',
+          'firstPicker',
+          'activeTurnUid',
+          'roundPacks',
+          'picks',
+          'revealStage',
+          'reactions',
+          'simSeed',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode',
+          'hostUid',
+          'guestUid',
+          'hostName',
+          'guestName',
+          'status',
+          'currentRoundIndex',
+          'firstPicker',
+          'activeTurnUid',
+          'roundPacks',
+          'picks',
+          'revealStage',
+          'reactions',
+          'simSeed',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.roomCode == roomCode
+        && isValidRoomCode(data.roomCode)
+        && isValidId(data.hostUid)
+        && (data.guestUid == null || isValidId(data.guestUid))
+        && data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 24
+        && (data.guestName == null || (data.guestName is string && data.guestName.size() >= 1 && data.guestName.size() <= 24))
+        && data.status in ['waiting', 'drafting', 'finished']
+        && data.currentRoundIndex is int && data.currentRoundIndex >= 0 && data.currentRoundIndex <= 5
+        && data.firstPicker in ['host', 'guest']
+        && (data.activeTurnUid == null || isValidId(data.activeTurnUid))
+        && data.roundPacks is list && data.roundPacks.size() == 6 && data.roundPacks[0] is map
+        && data.picks is list && data.picks.size() == 6 && data.picks[0] is map
+        && data.revealStage in ['hidden', 'chosen_revealed', 'all_revealed']
+        && isValidReactions(data.reactions)
+        && data.simSeed is int && data.simSeed >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isRoomParticipant(room) {
+      return isSignedIn() && (room.hostUid == request.auth.uid || room.guestUid == request.auth.uid);
+    }
+
+    match /rooms/{roomCode} {
+      allow get: if isSignedIn()
+        && isValidRoomCode(roomCode)
+        && (
+          isRoomParticipant(existing())
+          || (existing().status == 'waiting' && existing().guestUid == null)
+        );
+
+      allow list: if isSignedIn()
+        && (existing().hostUid == request.auth.uid || existing().guestUid == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidRoomCode(roomCode)
+        && isValidRoom(incoming(), roomCode)
+        && incoming().hostUid == request.auth.uid
+        && incoming().guestUid == null
+        && incoming().guestName == null
+        && incoming().status == 'waiting'
+        && incoming().currentRoundIndex == 0
+        && incoming().revealStage == 'hidden'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidRoomCode(roomCode)
+        && isValidRoom(incoming(), roomCode)
+        && existing().status != 'finished'
+        && incoming().roomCode == existing().roomCode
+        && incoming().hostUid == existing().hostUid
+        && incoming().roundPacks == existing().roundPacks
+        && incoming().simSeed == existing().simSeed
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Guest joins a waiting room
+          (
+            existing().status == 'waiting'
+            && existing().guestUid == null
+            && request.auth.uid != existing().hostUid
+            && incoming().guestUid == request.auth.uid
+            && incoming().guestName is string
+            && incoming().status == 'drafting'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'guestUid',
+              'guestName',
+              'status',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action 2: Participant makes a pick, reveals cards, or advances round/finishes draft
+          (
+            existing().status == 'drafting'
+            && isRoomParticipant(existing())
+            && incoming().guestUid == existing().guestUid
+            && incoming().guestName == existing().guestName
+            && incoming().hostName == existing().hostName
+            && (
+              incoming().activeTurnUid == null
+              || incoming().activeTurnUid == existing().hostUid
+              || incoming().activeTurnUid == existing().guestUid
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'picks',
+              'activeTurnUid',
+              'revealStage',
+              'currentRoundIndex',
+              'firstPicker',
+              'status',
+              'reactions',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action 3: Participant sends a reaction chip
+          (
+            existing().status == 'drafting'
+            && isRoomParticipant(existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'reactions',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidRoomCode(roomCode)
+        && existing().hostUid == request.auth.uid
+        && existing().status == 'waiting';
+    }
+  }
+}

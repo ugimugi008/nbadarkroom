@@ -1,0 +1,6 @@
+{
+  "name": "Blacktop Blind Draft",
+  "description": "A 2-player NBA mystery draft and streetball blacktop simulation game across official 1946-present NBA player-seasons.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
